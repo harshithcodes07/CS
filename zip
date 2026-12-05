@@ -1,0 +1,188 @@
+import io
+import re
+
+from flask import Flask, render_template, request, send_file
+
+from crypto_utils import DecryptError, decrypt, encrypt
+
+MAX_FILE = 5 * 1024 * 1024
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_FILE + 64 * 1024  # room for form fields and header
+
+
+def safe_name(name):
+    name = re.split(r"[\\/]", name or "")[-1]
+    name = "".join(c for c in name if c.isprintable() and c not in '<>:"|?*').strip(". ")
+    return name[-150:] or "file"
+
+
+def page(error=None, status=200):
+    return render_template("index.html", error=error), status
+
+
+def read_form():
+    upload = request.files.get("file")
+    password = request.form.get("password", "")
+    if not upload or not upload.filename:
+        raise ValueError("Choose a file.")
+    if not 8 <= len(password) <= 128:
+        raise ValueError("Password must be 8 to 128 characters.")
+    return upload.read(), upload.filename, password
+
+
+def download(data, name):
+    return send_file(
+        io.BytesIO(data), as_attachment=True, download_name=name,
+        mimetype="application/octet-stream",
+    )
+
+
+@app.get("/")
+def index():
+    return page()
+
+
+@app.post("/encrypt")
+def encrypt_file():
+    try:
+        data, filename, password = read_form()
+        if password != request.form.get("confirm", ""):
+            raise ValueError("The passwords do not match.")
+        if len(data) > MAX_FILE:
+            raise ValueError("File is larger than 5 MB.")
+    except ValueError as error:
+        return page(str(error), 400)
+    name = safe_name(filename)
+    return download(encrypt(data, name, password), name + ".enc")
+
+
+@app.post("/decrypt")
+def decrypt_file():
+    try:
+        data, _, password = read_form()
+        name, plain = decrypt(data, password)
+    except (ValueError, DecryptError) as error:
+        return page(str(error), 400)
+    return download(plain, safe_name(name))
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.errorhandler(413)
+def too_large(_error):
+    return page("File is larger than 5 MB.", 413)
+
+
+@app.after_request
+def headers(response):
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+if __name__ == "__main__":
+    app.run(port=5000)
+"""Password-based file encryption: scrypt key derivation + AES-256-GCM.
+
+File layout: MAGIC (5) | salt (16) | nonce (12) | ciphertext and tag
+The original file name is stored inside the encrypted part.
+"""
+import hashlib
+import os
+import struct
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+MAGIC = b"FENC1"
+HEADER = len(MAGIC) + 16 + 12
+
+
+class DecryptError(Exception):
+    pass
+
+
+def _key(password, salt):
+    return hashlib.scrypt(
+        password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32
+    )
+
+
+def encrypt(data, filename, password):
+    salt, nonce = os.urandom(16), os.urandom(12)
+    name = filename.encode()[:255]
+    payload = struct.pack(">H", len(name)) + name + data
+    cipher = AESGCM(_key(password, salt)).encrypt(nonce, payload, MAGIC + salt)
+    return MAGIC + salt + nonce + cipher
+
+
+def decrypt(blob, password):
+    """Return (original file name, data)."""
+    if len(blob) < HEADER + 16 or not blob.startswith(MAGIC):
+        raise DecryptError("This is not a file encrypted by SecureFile.")
+    salt = blob[5:21]
+    nonce = blob[21:HEADER]
+    try:
+        payload = AESGCM(_key(password, salt)).decrypt(nonce, blob[HEADER:], MAGIC + salt)
+    except InvalidTag:
+        raise DecryptError("Wrong password, or the file was changed or damaged.") from None
+    length = struct.unpack(">H", payload[:2])[0]
+    name = payload[2 : 2 + length].decode(errors="ignore")
+    return name, payload[2 + length :]
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SecureFile</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header>
+    <h1>SecureFile</h1>
+    <p>File Encryption and Decryption System using AES-256-GCM</p>
+  </header>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  <main>
+    <form method="post" action="/encrypt" enctype="multipart/form-data">
+      <h2>Encrypt a file</h2>
+      <label>File (max 5 MB) <input type="file" name="file" required></label>
+      <label>Password <input type="password" name="password" required minlength="8" maxlength="128"></label>
+      <label>Confirm password <input type="password" name="confirm" required minlength="8" maxlength="128"></label>
+      <button>Encrypt and download</button>
+    </form>
+    <form method="post" action="/decrypt" enctype="multipart/form-data">
+      <h2>Decrypt a file</h2>
+      <label>Encrypted .enc file <input type="file" name="file" required></label>
+      <label>Password <input type="password" name="password" required minlength="8" maxlength="128"></label>
+      <button>Decrypt and download</button>
+    </form>
+  </main>
+  <footer>Files are processed on the server and not saved by this app. A forgotten password cannot be recovered.
+  This is a student project: do not upload confidential files.</footer>
+</body>
+</html>
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; }
+header, footer { text-align: center; }
+h1 { color: #38bdf8; margin-bottom: 0; }
+main { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; max-width: 800px; margin: 24px auto; }
+form { display: flex; flex-direction: column; gap: 14px; padding: 20px; background: #1e293b; border-radius: 12px; }
+label { display: flex; flex-direction: column; gap: 6px; }
+input { width: 100%; padding: 9px; border: 1px solid #475569; border-radius: 6px; background: #0f172a; color: inherit; }
+button { padding: 11px; border: 0; border-radius: 6px; background: #38bdf8; color: #04121f; font-weight: 700; cursor: pointer; }
+.error { max-width: 800px; margin: 16px auto; padding: 12px; border-radius: 8px; background: #7f1d1d; }
+footer { color: #94a3b8; font-size: .85rem; max-width: 600px; margin: auto; }
+Flask==3.1.3
+cryptography==50.0.1
+gunicorn>=23,<27
+3.13
